@@ -1,7 +1,10 @@
 //! Logic for connecting to a derp server.
 
-use core::net::{IpAddr, SocketAddr};
+use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -30,6 +33,30 @@ impl From<io::Error> for Error {
     }
 }
 
+/// Type-erased async stream returned by a custom TCP dialer.
+pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
+
+/// Async dial callback `(host, port) -> io::Result<Box<dyn AsyncStream>>`.
+pub type CustomTcpDialFn = Arc<
+    dyn Fn(String, u16) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn AsyncStream>>> + Send>>
+        + Send
+        + Sync,
+>;
+
+static CUSTOM_TCP_DIALER: RwLock<Option<CustomTcpDialFn>> = RwLock::new(None);
+
+/// Configure an optional process-wide custom TCP dialer for DERP TLS connections.
+pub fn set_custom_tcp_dialer(dialer: Option<CustomTcpDialFn>) {
+    if let Ok(mut guard) = CUSTOM_TCP_DIALER.write() {
+        *guard = dialer;
+    }
+}
+
+fn custom_tcp_dialer() -> Option<CustomTcpDialFn> {
+    CUSTOM_TCP_DIALER.read().ok().and_then(|g| g.clone())
+}
+
 /// Dial a TLS connection to the first server that can successfully establish a TCP
 /// connection (they are tried serially in the order presented).
 ///
@@ -49,10 +76,46 @@ pub async fn dial_region_tls<'c>(
     )>,
     Error,
 > {
-    let Some((conn, server)) = dial_region_tcp(servers).await else {
-        return Ok(None);
-    };
-    let remote_addr = conn.peer_addr()?;
+    let (conn, server, remote_addr): (Box<dyn AsyncStream>, &'c ServerConnInfo, SocketAddr) =
+        if let Some(dial_fn) = custom_tcp_dialer() {
+            let mut dialed = None;
+            for server in servers {
+                if server.stun_only {
+                    continue;
+                }
+                if matches!(
+                    server.tls_validation_config,
+                    TlsValidationConfig::SelfSigned { .. }
+                ) {
+                    continue;
+                }
+                match dial_fn(server.hostname.clone(), server.https_port).await {
+                    Ok(stream) => {
+                        let remote_ip = match (server.ipv4, server.ipv6) {
+                            (IpUsage::FixedAddr(v4), _) => IpAddr::V4(v4),
+                            (_, IpUsage::FixedAddr(v6)) => IpAddr::V6(v6),
+                            _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        };
+                        dialed = Some((stream, server, SocketAddr::new(remote_ip, server.https_port)));
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, %server.hostname, "custom tcp dial to derp failed");
+                        continue;
+                    }
+                }
+            }
+            let Some(res) = dialed else {
+                return Ok(None);
+            };
+            res
+        } else {
+            let Some((tcp, server)) = dial_region_tcp(servers).await else {
+                return Ok(None);
+            };
+            let remote_addr = tcp.peer_addr()?;
+            (Box::new(tcp), server, remote_addr)
+        };
 
     let tls_conn = match &server.tls_validation_config {
         TlsValidationConfig::CommonName { common_name } => {

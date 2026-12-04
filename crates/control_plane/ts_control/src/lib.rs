@@ -24,7 +24,10 @@ use std::fmt;
 pub use client::{FilterUpdate, PeerUpdate, RegistrationError, StateUpdate, connect, register};
 #[doc(inline)]
 pub use config::{Config, DEFAULT_CONTROL_SERVER};
-pub use control_dialer::{ControlDialer, TcpDialer, complete_connection};
+pub use control_dialer::{
+    AsyncStream, ControlDialer, CustomTcpDialFn, TcpDialer, complete_connection,
+    set_custom_tcp_dialer,
+};
 pub use derp::{Map as DerpMap, Region as DerpRegion, convert_derp_map};
 pub use dial_plan::{DialCandidate, DialMode, DialPlan};
 pub use map_request_builder::MapRequestBuilder;

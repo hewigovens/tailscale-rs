@@ -1,6 +1,9 @@
 use core::fmt::{Debug, Formatter};
 use std::time::Instant;
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -30,6 +33,30 @@ impl Default for ControlDialer {
             attempted_candidates: Default::default(),
         }
     }
+}
+
+/// Type-erased async stream returned by a custom TCP dialer.
+pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
+
+/// Async dial callback `(host, port) -> io::Result<Box<dyn AsyncStream>>`.
+pub type CustomTcpDialFn = Arc<
+    dyn Fn(String, u16) -> Pin<Box<dyn Future<Output = tokio::io::Result<Box<dyn AsyncStream>>> + Send>>
+        + Send
+        + Sync,
+>;
+
+static CUSTOM_TCP_DIALER: RwLock<Option<CustomTcpDialFn>> = RwLock::new(None);
+
+/// Configure an optional process-wide custom TCP dialer for controlplane connections.
+pub fn set_custom_tcp_dialer(dialer: Option<CustomTcpDialFn>) {
+    if let Ok(mut guard) = CUSTOM_TCP_DIALER.write() {
+        *guard = dialer;
+    }
+}
+
+fn custom_tcp_dialer() -> Option<CustomTcpDialFn> {
+    CUSTOM_TCP_DIALER.read().ok().and_then(|g| g.clone())
 }
 
 /// Creates a TCP connection on the basis of a specific [`DialCandidate`].
@@ -197,6 +224,15 @@ impl ControlDialer {
         let port = url
             .port_or_known_default()
             .ok_or_else(|| Error::InvalidUrl(url.clone()))?;
+
+        if let Some(dial_fn) = custom_tcp_dialer() {
+            let conn = dial_fn(host.to_string(), port).await.map_err(|e| {
+                tracing::error!(error = %e, %url, %host, port, "custom tcp dial to control failed");
+                Error::Internal(InternalErrorKind::Io, Operation::ConnectToControlServer)
+            })?;
+            tracing::debug!(%host, port, "custom tcp connection to control");
+            return complete_connection(url, machine_keys, conn).await;
+        }
 
         let conn = next.dial(host, port).await.map_err(|e| {
             tracing::error!(error = %e, %url, %host, port, "dialing tcp");
